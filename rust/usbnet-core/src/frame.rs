@@ -177,18 +177,42 @@ pub fn decode(buf: &[u8]) -> Result<Frame, FrameError> {
 }
 
 /// 스트림에서 프레임을 하나씩 꺼낸다. EOF 는 `Ok(None)`.
+///
+/// <p>엔진이 새로 붙는 순간 스트림은 프레임 경계에 있지 않을 수 있다 — 상대는 그 전부터
+/// 프레임을 보내고 있었기 때문이다. 예전에는 그 첫 바이트들을 헤더로 믿고
+/// `frame length ... out of range` 로 링크를 끊었다. 그래서 USB 가 한 번 끊겨 다시 붙으면
+/// **다시 붙자마자 또 끊기는** 재연결 고리에 빠졌다(2026-12-16 실기기 로그:
+/// 03:16:38·03:16:51·03:16:53 연속). 이제는 **첫 프레임만** 한 바이트씩 밀어 가며
+/// 길이·CRC 가 맞는 자리를 찾아낸다([`FrameReader::read_frame_aligned`]).
+///
+/// <p>자리를 잡은 뒤에 경계가 어긋나면(길이·CRC) 예전처럼 오류로 링크를 끊는다 —
+/// 한가운데서 잘못 짚은 프레임을 터널에 넣는 것보다 1초 재연결이 안전하다.
 pub struct FrameReader<R: Read> {
     inner: R,
-    frame: Vec<u8>,
+    /// 스트림에서 읽었지만 아직 프레임으로 잘라 내지 않은 바이트.
+    pending: Vec<u8>,
     bad_crc: u64,
+    /// 첫 프레임 자리를 아직 못 찾았다.
+    aligning: bool,
+    /// 자리를 찾느라 건너뛴 바이트 수(진단 로그·시험용).
+    skipped: u64,
 }
+
+/// 첫 프레임 자리를 찾을 때 한 번에 읽는 양.
+const ALIGN_READ: usize = 4096;
+/// 확인이 끝난 앞부분을 이만큼 쌓이면 버린다(탐색 중 메모리 상한).
+const ALIGN_DRAIN_AT: usize = 8192;
+/// 자리를 찾느라 최대 이만큼까지 밀어 본다 — 넘으면 포기하고 링크를 끊는다.
+const ALIGN_LIMIT: u64 = 256 * 1024;
 
 impl<R: Read> FrameReader<R> {
     pub fn new(inner: R) -> Self {
         FrameReader {
             inner,
-            frame: Vec::with_capacity(2048),
+            pending: Vec::with_capacity(2048),
             bad_crc: 0,
+            aligning: true,
+            skipped: 0,
         }
     }
 
@@ -196,50 +220,133 @@ impl<R: Read> FrameReader<R> {
         self.bad_crc
     }
 
+    /// 첫 프레임 자리를 찾느라 건너뛴 바이트 수(0 이면 스트림이 곧바로 맞았다).
+    pub fn skipped(&self) -> u64 {
+        self.skipped
+    }
+
     pub fn read_frame(&mut self) -> io::Result<Option<Frame>> {
-        let mut header = [0u8; HEADER_LEN];
-        match read_fully(&mut self.inner, &mut header)? {
-            false => return Ok(None),
-            true => {}
+        if self.aligning {
+            return self.read_frame_aligned();
         }
-        let len = u16::from_be_bytes([header[2], header[3]]) as usize;
-        if len > MAX_PAYLOAD {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("frame length {len} out of range"),
-            ));
-        }
-        self.frame.clear();
-        self.frame.extend_from_slice(&header);
-        self.frame.resize(HEADER_LEN + len + TRAILER_LEN, 0);
-        if !read_fully(&mut self.inner, &mut self.frame[HEADER_LEN..])? {
-            return Ok(None);
-        }
-        match decode(&self.frame) {
-            Ok(f) => Ok(Some(f)),
-            Err(FrameError::BadCrc) => {
-                self.bad_crc += 1;
-                // 깨진 프레임 하나는 버리고 계속 읽는다.
-                self.read_frame()
+        loop {
+            if !self.fill(HEADER_LEN + TRAILER_LEN)? {
+                return Ok(None);
             }
-            Err(e) => Err(io::Error::new(io::ErrorKind::InvalidData, e.to_string())),
+            let len = u16::from_be_bytes([self.pending[2], self.pending[3]]) as usize;
+            if len > MAX_PAYLOAD {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("frame length {len} out of range"),
+                ));
+            }
+            let need = HEADER_LEN + len + TRAILER_LEN;
+            if !self.fill(need)? {
+                return Ok(None);
+            }
+            match decode(&self.pending[..need]) {
+                Ok(f) => {
+                    self.pending.drain(..need);
+                    return Ok(Some(f));
+                }
+                Err(FrameError::BadCrc) => {
+                    self.bad_crc += 1;
+                    // 깨진 프레임 하나는 버리고 계속 읽는다.
+                    self.pending.drain(..need);
+                    continue;
+                }
+                Err(e) => {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+                }
+            }
         }
+    }
+
+    /// 첫 프레임의 시작 자리를 찾아 그 프레임을 돌려준다.
+    ///
+    /// 후보 자리를 한 바이트씩 밀며 **길이가 말이 되고, 메시지 종류가 우리가 아는 것이고,
+    /// 끝까지 CRC 가 맞는** 프레임을 찾는다. CRC 가 2바이트라 쓰레기가 우연히 통과할 확률은
+    /// 1/65536 이고, 그 위에 종류 검사를 한 번 더 둔다.
+    fn read_frame_aligned(&mut self) -> io::Result<Option<Frame>> {
+        let mut off = 0usize;
+        loop {
+            // 지금 가진 바이트로 판단할 수 있는 데까지 오프셋을 민다.
+            while off + HEADER_LEN + TRAILER_LEN <= self.pending.len() {
+                let len =
+                    u16::from_be_bytes([self.pending[off + 2], self.pending[off + 3]]) as usize;
+                if len > MAX_PAYLOAD || !is_msg_type(self.pending[off]) {
+                    off += 1;
+                    continue;
+                }
+                let need = HEADER_LEN + len + TRAILER_LEN;
+                if self.pending.len() < off + need {
+                    break; // 프레임 하나가 다 들어올 때까지 더 읽는다
+                }
+                if let Ok(f) = decode(&self.pending[off..off + need]) {
+                    self.skipped += off as u64;
+                    self.aligning = false;
+                    self.pending.drain(..off + need);
+                    return Ok(Some(f));
+                }
+                off += 1; // CRC 가 틀렸다 — 한 바이트 더 밀어 본다
+            }
+            // 확인이 끝난 앞부분은 버려 메모리를 묶어 둔다(후보 자리는 남긴다).
+            if off >= ALIGN_DRAIN_AT {
+                self.skipped += off as u64;
+                self.pending.drain(..off);
+                off = 0;
+            }
+            let seen = self.skipped + off as u64;
+            if seen > ALIGN_LIMIT {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("USB 스트림에서 프레임 시작을 찾지 못했습니다 ({seen}바이트 확인)"),
+                ));
+            }
+            if !self.fill(self.pending.len() + 1)? {
+                return Ok(None); // 더 읽을 것이 없다 — 상대가 닫았다
+            }
+        }
+    }
+
+    /// `pending` 을 `n` 바이트 이상으로 채운다. 도중에 EOF 면 false.
+    fn fill(&mut self, n: usize) -> io::Result<bool> {
+        while self.pending.len() < n {
+            let mut chunk = [0u8; ALIGN_READ];
+            match self.inner.read(&mut chunk) {
+                Ok(0) => return Ok(false),
+                Ok(k) => self.pending.extend_from_slice(&chunk[..k]),
+                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(ref e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(true)
     }
 }
 
-/// 정확히 buf 를 채우고, 중간에 EOF 면 false.
-fn read_fully<R: Read>(r: &mut R, buf: &mut [u8]) -> io::Result<bool> {
-    let mut filled = 0;
-    while filled < buf.len() {
-        match r.read(&mut buf[filled..]) {
-            Ok(0) => return Ok(false),
-            Ok(n) => filled += n,
-            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(ref e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(true)
+/// 이 바이트가 우리가 아는 프레임 종류인가 — 정렬 탐색에서만 본다.
+///
+/// **새 메시지 종류를 추가하면 여기에도 넣어야 한다**(`every_msg_type_is_known` 시험이 잡는다).
+fn is_msg_type(t: u8) -> bool {
+    matches!(
+        t,
+        msg::HELLO
+            | msg::HELLO_ACK
+            | msg::TCP_OPEN
+            | msg::TCP_OPEN_OK
+            | msg::TCP_OPEN_FAIL
+            | msg::TCP_DATA
+            | msg::TCP_CLOSE
+            | msg::TCP_WINDOW
+            | msg::UDP_OPEN
+            | msg::UDP_DGRAM
+            | msg::PING
+            | msg::PONG
+            | msg::APK_OFFER
+            | msg::APK_CHUNK
+            | msg::APK_DONE
+    )
 }
 
 // --- 메시지별 페이로드 도우미 -------------------------------------------
@@ -420,21 +527,80 @@ mod tests {
     #[test]
     fn reader_skips_bad_crc_frame() {
         let mut stream = Vec::new();
+        push(
+            &mut stream,
+            Frame::new(msg::HELLO, 0, &hello_payload(ROLE_CLIENT)),
+        );
         push(&mut stream, Frame::new(msg::PING, 1, &ping_payload(10)));
         push(&mut stream, Frame::new(msg::PONG, 1, &ping_payload(10)));
-        stream[9] ^= 0xFF; // 첫 프레임(PING) 페이로드 훼손
+        stream[28] ^= 0xFF; // 두 번째 프레임(PING) 페이로드 훼손
         let mut r = FrameReader::new(&stream[..]);
+        let a = r.read_frame().unwrap().unwrap();
+        assert_eq!(a.typ, msg::HELLO);
         let f = r.read_frame().unwrap().unwrap();
         assert_eq!(f.typ, msg::PONG);
         assert_eq!(r.bad_crc(), 1);
+        assert_eq!(r.skipped(), 0, "자리가 잡힌 뒤에는 한 바이트도 밀지 않는다");
+    }
+
+    /// 2026-12-16 실기기 로그의 `frame length 45435 out of range` — 엔진이 프레임 중간에서
+    /// 시작해도 다음 프레임 자리를 찾아 이어 읽는다(예전에는 그 자리에서 링크를 끊었다).
+    #[test]
+    fn oversize_length_at_start_aligns_to_next_frame() {
+        let mut stream = vec![0xFFu8; 8]; // 길이 필드가 0xFFFF 인 쓰레기
+        push(&mut stream, Frame::new(msg::PING, 1, &ping_payload(10)));
+        let mut r = FrameReader::new(&stream[..]);
+        let f = r.read_frame().unwrap().unwrap();
+        assert_eq!(f.typ, msg::PING);
+        assert_eq!(r.skipped(), 8);
+        assert!(r.read_frame().unwrap().is_none());
     }
 
     #[test]
-    fn oversize_length_is_an_error() {
-        let mut stream = vec![msg::PING, 0, 0xFF, 0xFF, 0, 0, 0, 1];
-        stream.extend_from_slice(&[0u8; 8]);
-        let mut r = FrameReader::new(&stream[..]);
+    fn mid_frame_start_aligns_to_next_frame() {
+        let mut stream = Vec::new();
+        let first = Frame::new(msg::TCP_DATA, 7, &[0xAB; 40]);
+        push(&mut stream, first.clone());
+        push(&mut stream, Frame::new(msg::PONG, 8, &ping_payload(99)));
+        let first_len = HEADER_LEN + 40 + TRAILER_LEN;
+        // 첫 프레임의 페이로드 한가운데부터 읽기 시작한다.
+        let mut r = FrameReader::new(&stream[5..]);
+        let f = r.read_frame().unwrap().unwrap();
+        assert_eq!(f.typ, msg::PONG);
+        assert_eq!(f.session, 8);
+        assert_eq!(r.skipped(), (first_len - 5) as u64);
+    }
+
+    #[test]
+    fn aligning_gives_up_on_pure_garbage() {
+        // 프레임이 하나도 없는 쓰레기 — 영원히 돌지 않고 오류로 끝난다.
+        let garbage = vec![0u8; 300 * 1024];
+        let mut r = FrameReader::new(&garbage[..]);
         assert!(r.read_frame().is_err());
+    }
+
+    #[test]
+    fn every_msg_type_is_known() {
+        // 정렬 탐색이 새 메시지 종류를 걸러 버리지 않도록 전부 등록돼 있어야 한다.
+        for t in [
+            msg::HELLO,
+            msg::HELLO_ACK,
+            msg::TCP_OPEN,
+            msg::TCP_OPEN_OK,
+            msg::TCP_OPEN_FAIL,
+            msg::TCP_DATA,
+            msg::TCP_CLOSE,
+            msg::TCP_WINDOW,
+            msg::UDP_OPEN,
+            msg::UDP_DGRAM,
+            msg::PING,
+            msg::PONG,
+            msg::APK_OFFER,
+            msg::APK_CHUNK,
+            msg::APK_DONE,
+        ] {
+            assert!(is_msg_type(t), "메시지 종류 {t:#04x} 가 정렬 탐색에 없습니다");
+        }
     }
 
     #[test]

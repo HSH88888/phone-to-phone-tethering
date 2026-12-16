@@ -94,9 +94,21 @@ impl Engine {
             let s = stats.clone();
             threads.push(thread::spawn(move || {
                 let mut frames = FrameReader::new(PollReader::new(reader_file, st.clone()));
+                let mut align_reported = false;
                 loop {
                     match frames.read_frame() {
                         Ok(Some(f)) => {
+                            // 시작할 때 상대는 이미 프레임 중간을 보내고 있었을 수 있다 —
+                            // 몇 바이트를 건너뛰고 자리를 잡았는지 한 줄 남긴다(진단용).
+                            if !align_reported {
+                                align_reported = true;
+                                let k = frames.skipped();
+                                if k > 0 {
+                                    lg.line(&format!(
+                                        "USB 스트림 정렬 — {k}바이트를 건너뛰고 첫 프레임을 찾았습니다"
+                                    ));
+                                }
+                            }
                             s.add_link_rx(HEADER_LEN + f.payload.len() + TRAILER_LEN);
                             srv.on_frame(&f);
                         }
@@ -145,9 +157,19 @@ impl Engine {
             let c = cli.clone();
             threads.push(thread::spawn(move || {
                 let mut frames = FrameReader::new(PollReader::new(reader_file, st.clone()));
+                let mut align_reported = false;
                 loop {
                     match frames.read_frame() {
                         Ok(Some(f)) => {
+                            if !align_reported {
+                                align_reported = true;
+                                let k = frames.skipped();
+                                if k > 0 {
+                                    lg.line(&format!(
+                                        "USB 스트림 정렬 — {k}바이트를 건너뛰고 첫 프레임을 찾았습니다"
+                                    ));
+                                }
+                            }
                             s.add_link_rx(HEADER_LEN + f.payload.len() + TRAILER_LEN);
                             c.on_frame(&f);
                         }

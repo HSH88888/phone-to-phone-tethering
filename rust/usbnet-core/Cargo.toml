@@ -1,6 +1,6 @@
 [package]
 name = "usbnet-core"
-version = "2.0.13"
+version = "2.0.14"
 edition = "2021"
 description = "RustUsbNet — USB-C 인터넷 공유 + 앱(APK) 전송 터널 코어 (프레이밍, IPv4/TCP/UDP, TUN 스택, 중계, JNI 접착제). std 만 사용, 외부 크레이트 0개"
 license = "MIT"

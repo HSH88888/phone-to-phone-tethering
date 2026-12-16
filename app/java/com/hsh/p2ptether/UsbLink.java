@@ -24,6 +24,8 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
 
@@ -115,8 +117,29 @@ public final class UsbLink {
     /** 로그 한 줄 최대 길이 — 줄바꿈 없이 흘러오는 출력에서 화면이 멈추지 않게 한다. */
     private static final int LOG_LINE_MAX = 500;
 
-    /** USB 송수신 버퍼 — 한 번에 크게 옮겨 프레임·flush 횟수를 줄인다(Rust 코어는 32KB 프레임까지 받는다). */
-    private static final int PUMP_BUF = 65536;
+    /**
+     * USB 한 번에 넘길 수 있는 최대 바이트 — 안드로이드 USBFS/AOA 커널 버퍼 상한 16KB.
+     *
+     * <p>이보다 크게 한 번에 넘기면 커널이 요청을 **16KB 로 잘라** 처리한다. 그때 드라이버에 따라
+     * 남은 바이트를 조용히 버리거나(짧은 쓰기) 카운터를 잘못 돌려주는데, 자바 스트림은 그 사실을
+     * 알려 주지 않아 **바이트가 유실된 채로 다음 프레임을 읽게 된다.** 그러면 프레임 경계가
+     * 한 칸씩 어긋나 `frame length 45435 out of range` 같은 값이 나오고, Rust 코어가 그 링크를
+     * 끊어 VPN 이 재연결된다(2026-12-16 실기기 로그).
+     *
+     * <p>그래서 읽기·쓰기 모두 **한 번에 16KB 를 넘지 않게** 쪼갠다. 쪼개도 스트림은 그대로라
+     * 속도는 USB 대역폭이 정한다(16KB × 요청 수).
+     */
+    private static final int USB_CHUNK = 16384;
+
+    /**
+     * USB 송수신 버퍼.
+     *
+     * <p>예전에는 65536 이었다 — Rust 코어가 32KB 프레임을 쓰니 한 번에 크게 옮기자는 뜻이었지만,
+     * 정작 USB 쪽 커널 버퍼는 16KB 라 그 위로는 어차피 잘렸다. 지금은 버퍼 자체를 16KB 로 두어
+     * 펌프가 읽는 양·파이프에 쓰는 양·USB 로 넘기는 양이 모두 상한 안에 들어오게 한다
+     * ({@link #USB_CHUNK}).
+     */
+    private static final int PUMP_BUF = USB_CHUNK;
 
     /** 끊김 뒤 자동 재연결 간격과 횟수(1초 × 30 = 약 30초까지 다시 찾는다). */
     private static final long RECONNECT_DELAY_MS = 1000L;
@@ -1078,7 +1101,7 @@ public final class UsbLink {
             if (closed) {
                 return 0; // 닫힘 = 끊김. 이것만 0 이다.
             }
-            int n = conn.bulkTransfer(in, buf, 0, len, 500);
+            int n = conn.bulkTransfer(in, buf, 0, Math.min(len, USB_CHUNK), 500);
             // bulkTransfer 는 타임아웃에 -1, zero-length packet(ZLP)에 0 을 준다.
             //
             // 예전에는 0 을 그대로 넘겨 pumpIn 이 "스트림이 닫혔다"고 오해해 연결을 닫아 버렸다.
@@ -1094,9 +1117,12 @@ public final class UsbLink {
                 if (closed) {
                     throw new IOException("USB 채널이 닫혔습니다");
                 }
-                int n = conn.bulkTransfer(out, buf, off + sent, len - sent, 2000);
+                // USBFS 는 요청을 16KB 넘게 받지 않는다 — 넘겨 보내면 나머지가 잘린다.
+                int want = Math.min(len - sent, USB_CHUNK);
+                int n = conn.bulkTransfer(out, buf, off + sent, want, 2000);
                 if (n > 0) {
-                    sent += n;
+                    // 짧게 갔다면(드라이버가 일부만 옮겼다) 남은 바이트를 이어 보낸다.
+                    sent += Math.min(n, want);
                     idle = 0;
                     continue;
                 }
@@ -1130,24 +1156,53 @@ public final class UsbLink {
         private final ParcelFileDescriptor pfd;
         private final FileInputStream fis;
         private final FileOutputStream fos;
+        /**
+         * 쓰기용 채널 — `FileOutputStream.write()` 는 **몇 바이트가 실제로 들어갔는지 알려 주지
+         * 않는다.** 액세서리(f_accessory) 드라이버는 16KB 를 넘는 쓰기를 잘라서 받고 남은 양을
+         * 돌려주지 않으므로, 그대로 쓰면 조용히 바이트가 사라진다(프레임 경계 어긋남 → 끊김).
+         * 채널의 `write` 는 실제로 쓴 바이트 수를 돌려주므로 남은 몫을 이어 쓸 수 있다.
+         */
+        private final FileChannel out;
 
         AccChan(ParcelFileDescriptor pfd, FileInputStream fis, FileOutputStream fos) {
             this.pfd = pfd;
             this.fis = fis;
             this.fos = fos;
+            this.out = fos.getChannel();
         }
 
         @Override
         int read(byte[] buf, int len) throws IOException {
-            int n = fis.read(buf, 0, len);
+            int n = fis.read(buf, 0, Math.min(len, USB_CHUNK));
             // 파일 스트림은 EOF 에서 -1 을 준다. 우리 규약(0 = 끊김, -1 = 기다림)에 맞춘다.
             return n < 0 ? 0 : n;
         }
 
         @Override
         void write(byte[] buf, int off, int len) throws IOException {
-            fos.write(buf, off, len);
-            fos.flush();
+            final int end = off + len;
+            int pos = off;
+            int stalls = 0;
+            while (pos < end) {
+                // 한 번에 16KB 까지만 — 커널 버퍼 상한을 넘기지 않는다.
+                ByteBuffer bb = ByteBuffer.wrap(buf, pos, Math.min(end - pos, USB_CHUNK));
+                int n = out.write(bb);
+                if (n > 0) {
+                    pos += n; // 짧게 갔다면 남은 몫을 이어 쓴다.
+                    stalls = 0;
+                    continue;
+                }
+                // 0 바이트 — 드라이버 큐가 잠깐 찼다. 조금 쉬었다 다시 쓴다.
+                if (++stalls > 100) {
+                    throw new IOException("액세서리 쓰기 실패(진행 없음)");
+                }
+                try {
+                    Thread.sleep(2L * stalls);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("USB 송신 중단됨", e);
+                }
+            }
         }
 
         @Override

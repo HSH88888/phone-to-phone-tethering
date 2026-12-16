@@ -282,6 +282,11 @@ impl Server {
                 }
             }
             msg::HELLO => {
+                // 상대 폰이 엔진을 **새로 열었다** — 그 전에 맺어 둔 세션은 모두 죽은 것이다
+                // (상대 앱의 TCP 연결도 사라졌다). 상대는 세션 번호를 1부터 다시 매기므로,
+                // 옛 세션을 남겨 두면 새 `TCP_OPEN` 이 `contains` 에 걸려 **조용히 버려진다** —
+                // USB 가 끊겼다 다시 붙은 뒤 인터넷이 응답 없이 멈추던 원인.
+                self.drop_all_sessions();
                 if let Some(&role) = f.payload.get(1) {
                     self.stats.peer_role.store(role, Ordering::Relaxed);
                     self.log.line(&format!(
@@ -402,6 +407,27 @@ impl Server {
             }
             self.stats.conns.store(map.len() as i32, Ordering::Relaxed);
         }
+    }
+
+    /// 상대 폰이 재연결됐을 때 옛 세션을 모두 닫는다.
+    ///
+    /// 중계 스레드는 `flow.close()` 로 깨어나 소켓을 정리하고, 송신 큐가 닫혀
+    /// 쓰기 루프도 끝난다(세션 번호가 다시 1부터 시작해도 충돌하지 않는다).
+    fn drop_all_sessions(&self) {
+        let ids: Vec<u32> = match self.sessions.lock() {
+            Ok(map) => map.keys().copied().collect(),
+            Err(_) => return,
+        };
+        if ids.is_empty() {
+            return;
+        }
+        let n = ids.len();
+        for id in ids {
+            self.remove_session(id);
+        }
+        self.log.line(&format!(
+            "상대 폰 재연결 — 이전 세션 {n}개를 정리했습니다"
+        ));
     }
 
     fn with_tcp(&self, id: u32, f: impl FnOnce(&mpsc::Sender<TcpCmd>)) {
