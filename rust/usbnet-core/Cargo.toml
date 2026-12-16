@@ -1,0 +1,15 @@
+[package]
+name = "usbnet-core"
+version = "2.0.13"
+edition = "2021"
+description = "RustUsbNet — USB-C 인터넷 공유 + 앱(APK) 전송 터널 코어 (프레이밍, IPv4/TCP/UDP, TUN 스택, 중계, JNI 접착제). std 만 사용, 외부 크레이트 0개"
+license = "MIT"
+
+[lib]
+name = "usbnet"
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
+# 외부 크레이트 0개 — 순수 Rust(std)와 안드로이드 bionic 기본 심볼만 사용한다.
+# (이 자리에 레지스트리 크레이트가 하나라도 들어가면 "순수 Rust" 원칙 위반이다.)
+[dependencies]

@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- AOA 2.0: 이 앱이 붙으면 시스템이 앱을 띄우고 액세서리 권한을 준다. -->
+<resources>
+    <usb-accessory
+        manufacturer="HSH"
+        model="PhoneToPhoneTether"
+        version="1.0" />
+</resources>

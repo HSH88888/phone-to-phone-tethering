@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 폰투폰테더링 런처 아이콘 (Android 8+ 적응형).
+     앞면은 mipmap-*/ic_launcher_foreground.png — 108dp 층 가운데 72dp 만 보이므로
+     원본 그림을 2/3 크기로 줄여 넣었다(tools/gen_icon.py). -->
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@color/ic_launcher_background" />
+    <foreground android:drawable="@mipmap/ic_launcher_foreground" />
+</adaptive-icon>

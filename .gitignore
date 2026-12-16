@@ -1,0 +1,12 @@
+# 빌드 산출물
+/build/
+/dist/
+/rust/target/
+
+# 릴리스 서명 키는 절대 저장소에 넣지 않는다
+*.jks
+*.keystore
+*.p12
+
+# 이 작업 환경 전용 로컬 링커 설정
+/rust/.cargo/
