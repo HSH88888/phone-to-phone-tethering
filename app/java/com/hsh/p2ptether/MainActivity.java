@@ -26,7 +26,9 @@ import android.text.InputType;
 import android.text.TextWatcher;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewParent;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
@@ -118,6 +120,14 @@ public class MainActivity extends Activity {
             "인터넷 받기 중에는 와이파이 대신 USB 케이블로 통신합니다. "
             + "케이블을 연결하기 전까지는 이 폰의 와이파이/LTE 가 그대로 동작합니다.";
 
+    /**
+     * `USB 인터넷` 화면의 로그 상자 높이(dp) — 남은 높이를 받아 찌그러지던 자리를 대신한다.
+     *
+     * <p>11sp 모노 글꼴로 대략 14~16줄이 들어가고, 위쪽 카드를 다 내리지 않아도 로그를 읽을 수 있는
+     * 크기다. 화면이 아주 작으면 바깥 페이지 스크롤로 나머지를 본다.</p>
+     */
+    private static final int LOG_HEIGHT_DP = 232;
+
     private static final int BG = 0xFF0B0F14;
     private static final int CARD = 0xFF141C24;
     private static final int LINE = 0xFF223040;
@@ -156,6 +166,8 @@ public class MainActivity extends Activity {
     private TextView orderStep2;
     private TextView logView;
     private ScrollView logScroll;
+    /** `USB 인터넷` 화면 전체를 감싸는 스크롤 — 작은 화면에서도 로그까지 내려 볼 수 있다. */
+    private ScrollView usbScroll;
 
     // 차단 화면
     /** `데이터 차단` 화면 전체를 감싸는 스크롤 — 키보드가 올라와도 같이 밀린다. */
@@ -478,24 +490,36 @@ public class MainActivity extends Activity {
 
     // --- USB 인터넷 화면 ---------------------------------------------------
 
+    /**
+     * `USB 인터넷` 화면 — <b>전체를 하나의 ScrollView 로 감싼다</b>(v2.0.15).
+     *
+     * <p>예전에는 페이지가 화면 높이에 맞춰지고 `상태 로그` 상자가 남은 높이(`weight 1`)를
+     * 받았는데, 위쪽 카드(상태 · 연결 순서 · 값 8줄)가 작은 화면을 거의 다 먹어 로그가 몇 dp 로
+     * 찌그러져 글자가 보이지 않았다. 이제 페이지 전체가 스크롤되고({@link #buildBlockPage()} 와
+     * 같은 방식), 로그 상자는 {@link #LOG_HEIGHT_DP} 높이를 스스로 갖는다. 손가락이 로그 위에
+     * 있을 때는 바깥 스크롤이 가로채지 않도록 {@link InnerScroll} 을 쓴다.</p>
+     */
     private View buildUsbPage() {
+        usbScroll = new ScrollView(this);
+        usbScroll.setFillViewport(true);
+
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
 
         statusPill = textView("●  대기 중", 15, GREEN, true);
         statusPill.setGravity(Gravity.CENTER);
-        statusPill.setPadding(dp(12), dp(10), dp(12), dp(10));
+        statusPill.setPadding(dp(12), dp(9), dp(12), dp(9));
         statusPill.setBackground(roundRect(CARD, dp(10), LINE));
-        root.addView(statusPill, matchWidth(0, 0, 0, dp(10)));
+        root.addView(statusPill, matchWidth(0, 0, 0, dp(8)));
 
         // 연결 순서 — 지금 해야 할 단계를 색으로 보여 준다(① 모드 선택 → ② 케이블).
         LinearLayout order = new LinearLayout(this);
         order.setOrientation(LinearLayout.VERTICAL);
         order.setBackground(roundRect(CARD, dp(10), LINE));
-        order.setPadding(dp(14), dp(10), dp(14), dp(10));
+        order.setPadding(dp(12), dp(8), dp(12), dp(8));
         order.addView(textView("연결 순서", 11, DIM, true));
         orderStep1 = textView(UsbLink.ORDER_STEP1, 13, AMBER, true);
-        orderStep1.setPadding(0, dp(4), 0, dp(3));
+        orderStep1.setPadding(0, dp(3), 0, dp(2));
         orderStep2 = textView(UsbLink.ORDER_STEP2, 13, DIM, true);
         order.addView(orderStep1);
         order.addView(orderStep2);
@@ -504,7 +528,7 @@ public class MainActivity extends Activity {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setBackground(roundRect(CARD, dp(12), LINE));
-        card.setPadding(dp(14), dp(12), dp(14), dp(12));
+        card.setPadding(dp(14), dp(8), dp(14), dp(8));
         usbValue = addRow(card, "USB 연결");
         modeValue = addRow(card, "현재 모드");
         peerValue = addRow(card, "상대 폰");
@@ -517,7 +541,7 @@ public class MainActivity extends Activity {
 
         LinearLayout buttons = new LinearLayout(this);
         buttons.setOrientation(LinearLayout.HORIZONTAL);
-        buttons.setPadding(0, dp(10), 0, dp(6));
+        buttons.setPadding(0, dp(8), 0, dp(6));
 
         Button give = button("인터넷 주기", GREEN, 0xFF07240F);
         give.setOnClickListener(new View.OnClickListener() {
@@ -547,22 +571,73 @@ public class MainActivity extends Activity {
 
         // 인터넷 받기의 동작 안내 — VPN 은 케이블이 실제로 이어진 뒤에만 열린다.
         usbNote = textView(USB_NOTE, 11, DIM, false);
-        usbNote.setPadding(0, dp(4), 0, dp(2));
+        usbNote.setPadding(0, dp(2), 0, 0);
         root.addView(usbNote);
 
-        addLogHeader(root, 6);
+        addLogHeader(root, 8);
 
         logView = textView("", 11, 0xFFB6C7D3, false);
         logView.setTypeface(Typeface.MONOSPACE);
         logView.setTextIsSelectable(true);
-        logScroll = new ScrollView(this);
+        logScroll = new InnerScroll(this);
         logScroll.setBackground(roundRect(CARD, dp(10), LINE));
         logScroll.setPadding(dp(10), dp(8), dp(10), dp(8));
-        logScroll.addView(logView);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f);
-        root.addView(logScroll, lp);
-        return root;
+        // 폭을 꽉 채운다 — 긴 줄이 가로로 잘리지 않고 로그 상자 안에서 줄바꿈된다.
+        logScroll.addView(logView, new ScrollView.LayoutParams(
+                ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.WRAP_CONTENT));
+        // 남은 높이(`weight 1`) 대신 고정 높이 — 위쪽 카드가 커도 로그가 찌그러지지 않는다.
+        root.addView(logScroll, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(LOG_HEIGHT_DP)));
+
+        usbScroll.addView(root, new ScrollView.LayoutParams(
+                ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.WRAP_CONTENT));
+        return usbScroll;
+    }
+
+    /**
+     * 로그 상자 전용 스크롤 — 바깥 페이지 스크롤이 손가락을 가로채지 않게 한다.
+     *
+     * <p>안드로이드 터치는 <b>바깥 ViewGroup 이 먼저</b> 가로챌 기회를 갖는다. 그래서 세로로 겹친
+     * 두 스크롤(바깥 페이지 + 안쪽 로그)에서는 로그를 넘기려는 손가락을 바깥이 먼저 잡아 버려
+     * 로그를 위아래로 넘길 수 없다. 누른 순간에는 안쪽이 잡고, 로그가 그 방향으로 더 넘어갈 수
+     * 없을 때만 바깥에 넘겨 준다 — 로그 끝에서는 자연스럽게 페이지가 넘어간다.</p>
+     */
+    private static final class InnerScroll extends ScrollView {
+        private float downY;
+
+        InnerScroll(Context c) {
+            super(c);
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent ev) {
+            ViewParent parent = getParent();
+            switch (ev.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    downY = ev.getY();
+                    if (parent != null) {
+                        parent.requestDisallowInterceptTouchEvent(true);
+                    }
+                    break;
+                case MotionEvent.ACTION_MOVE:
+                    if (parent != null) {
+                        // 손가락이 위로 가면 로그를 아래로 내리는 중 — 그 방향으로 더 넘어갈 때만 계속 잡는다.
+                        boolean fingerUp = ev.getY() < downY;
+                        boolean more = fingerUp ? canScrollVertically(1) : canScrollVertically(-1);
+                        parent.requestDisallowInterceptTouchEvent(more);
+                    }
+                    break;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    if (parent != null) {
+                        parent.requestDisallowInterceptTouchEvent(false);
+                    }
+                    break;
+                default:
+                    break;
+            }
+            return super.onTouchEvent(ev);
+        }
     }
 
     // --- 데이터 차단 화면 (한앱 데이터 구성 그대로) -------------------------
